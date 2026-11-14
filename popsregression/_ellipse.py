@@ -155,6 +155,201 @@ def _ellipse_nll_hess_diag(psi, Z, y, b0, weights, delta, rho):
     return np.concatenate([hd_c, hd_U.ravel()])
 
 
+def _psd_power(S, *powers, cut=1e-14):
+    """``S**a`` for each ``a`` from one eigendecomposition of a PSD matrix.
+
+    Eigenvalues below ``cut`` times the largest are dropped, so negative
+    powers act on the range of ``S`` only.
+    """
+    w, V = eigh(0.5 * (S + S.T))
+    keep = w > cut * max(w.max(), np.finfo(float).tiny)
+    Vk, wk = V[:, keep], w[keep]
+    out = [(Vk * wk**a) @ Vk.T for a in powers]
+    return out[0] if len(out) == 1 else out
+
+
+def _moment_start(Z, resid, b0, weights, delta, rho):
+    """Closed-form starting shape for the reweighting solver.
+
+    The POPS correction of datum ``i`` is the smallest parameter shift that
+    fits it exactly, ``d_i = A^+ z_i r_i / h_i`` with ``A = Z^T W Z`` and
+    leverage ``h_i = z_i^T A^+ z_i``. Their weighted second moment
+    ``S = sum_i w_i d_i d_i^T / sum_i w_i`` sets the shape (one pass over the
+    data, no optimization). Its scale ``c`` minimizes the objective along
+    ``c * S`` (a scalar search, O(n_samples) per evaluation).
+    """
+    from scipy.optimize import minimize_scalar
+
+    A = Z.T @ (weights[:, None] * Z)
+    Ainv = _psd_power(A, -1.0, cut=1e-12)
+    ZA = Z @ Ainv
+    h = np.einsum("ij,ij->i", ZA, Z)
+    live = (weights > 0) & (h > 1e-12 * max(h.max(), np.finfo(float).tiny))
+    g = np.where(live, resid / np.where(live, h, 1.0), 0.0)
+    D = ZA * (np.sqrt(weights) * g)[:, None]
+    S = D.T @ D / weights.sum()
+    wS, VS = eigh(S)
+    LS = VS[:, wS > 0] * np.sqrt(wS[wS > 0])
+    a = np.sum((Z @ LS) ** 2, axis=1)  # z^T S z, never negative
+    n_dim = Z.shape[1]
+    k = 0.5 * (n_dim - 1)
+    r2 = resid * resid
+
+    def scaled(log_c):
+        v = b0 + np.exp(log_c) * a + delta * delta
+        log_q, _, _ = smooth_log(1.0 - r2 / v, rho)
+        val = float(weights @ (0.5 * np.log(v) - k * log_q))
+        return val if np.isfinite(val) else np.inf
+
+    covering = r2[live] / np.maximum(a[live], np.finfo(float).tiny)
+    hi = np.log(max(covering.max(), 1e-300)) + 1.0
+    res = minimize_scalar(scaled, bounds=(hi - 60.0, hi), method="bounded")
+    return np.exp(res.x) * S
+
+
+def _reweight_widths(Z, resid, b0, weights, delta, rho_schedule, max_iter, tol, B):
+    """Fit ``B`` (the ``U U^T`` block, full rank) by fixed-point reweighting.
+
+    The objective of :func:`_ellipse_nll` at fixed center is
+    ``sum_i w_i (0.5 log v_i - k L_rho(q_i))`` with
+    ``v_i = b0_i + z_i^T B z_i + delta**2``. Its gradient in ``B`` is
+    ``N - M`` with ``N = sum_i w_i z_i z_i^T / (2 v_i)`` and
+    ``M = sum_i w_i k L'_rho(q_i) r_i**2 / v_i**2 z_i z_i^T``, so a
+    stationary point satisfies ``B N B = B M B``. With ``N`` and ``M`` held at
+    the current ``B`` this is solved by the matrix geometric mean
+    ``B' = N^-1/2 (N^1/2 B M B N^1/2)^1/2 N^-1/2``, an iteratively reweighted
+    update: each step costs two weighted Gram matrices (O(n_samples *
+    n_dim**2)) and a few eigendecompositions (O(n_dim**3)), with no line
+    search over ``n_dim**2`` parameters. A step that raises the objective is
+    shortened along the geodesic ``B^1/2 (B^-1/2 B' B^-1/2)^a B^1/2``.
+
+    The optimum usually lies on the PSD boundary (rank deficient), where the
+    update has spurious fixed points: ``B' = B`` whenever ``N = M`` on the
+    range of ``B``, and a multiplicative update cannot regrow a direction it
+    has collapsed. When the update stalls, a projected-gradient step along
+    the negative part of ``N - M`` (a scalar line search) adds back the
+    directions that lower the objective; the fit stops when neither step
+    descends. Accepted updates are lengthened along the geodesic (up to 8x)
+    and halved on failure.
+
+    Returns ``B``, the number of accepted steps, and per-stage records.
+    """
+    n_dim = Z.shape[1]
+    k = 0.5 * (n_dim - 1)
+    r2 = resid * resid
+    A_MAX = 8.0
+
+    def evaluate(B, rho):
+        # z^T B z as ||L^T z||^2 with B = L L^T: never negative. The direct
+        # form (Z @ B) * Z cancels when B is ill-conditioned and gave v < 0.
+        w, V = eigh(0.5 * (B + B.T))
+        keep = w > 0.0
+        L = V[:, keep] * np.sqrt(w[keep])
+        v = b0 + np.sum((Z @ L) ** 2, axis=1) + delta * delta
+        log_q, d_log_q, _ = smooth_log(1.0 - r2 / v, rho)
+        value = float(weights @ (0.5 * np.log(v) - k * log_q))
+        if not np.isfinite(value):  # never accepted as a descent
+            value = np.inf
+        return value, v, d_log_q
+
+    def grams(v, d_log_q):
+        Nm = Z.T @ ((0.5 * weights / v)[:, None] * Z)
+        Mm = Z.T @ ((weights * k * d_log_q * r2 / (v * v))[:, None] * Z)
+        return Nm, Mm
+
+    def reweight(B, value, v, d_log_q, rho, a):
+        """Geodesic step of length ``a`` (halved until it descends)."""
+        Nm, Mm = grams(v, d_log_q)
+        Nh, Nmh = _psd_power(Nm, 0.5, -0.5)
+        Bn = Nmh @ _psd_power(Nh @ (B @ Mm @ B) @ Nh, 0.5) @ Nmh
+        roots = None
+        while a >= 1e-3:
+            if a != 1.0:
+                if roots is None:
+                    roots = _psd_power(B, 0.5, -0.5)
+                Bh, Bmh = roots
+                Bn_a = Bh @ _psd_power(Bmh @ Bn @ Bmh, a) @ Bh
+            else:
+                Bn_a = Bn
+            Bn_a = 0.5 * (Bn_a + Bn_a.T)
+            new = evaluate(Bn_a, rho)
+            if new[0] <= value and np.isfinite(new[0]):
+                return Bn_a, new, a
+            a *= 0.5
+        return None
+
+    def grow(B, value, v, d_log_q, rho):
+        """Projected-gradient step ``B - t (N - M)_-`` (stays PSD).
+
+        Recovers the directions the multiplicative update cannot regrow:
+        at a stationary point the gradient ``N - M`` is PSD on the null
+        space of ``B``; its negative part is the descent direction there.
+        """
+        from scipy.optimize import minimize_scalar
+
+        Nm, Mm = grams(v, d_log_q)
+        w, V = eigh(0.5 * ((Nm - Mm) + (Nm - Mm).T))
+        neg = w < -1e-12 * max(np.abs(w).max(), np.finfo(float).tiny)
+        if not neg.any():
+            return None
+        Dv = V[:, neg] * np.sqrt(-w[neg])
+        D = Dv @ Dv.T
+        a_D = np.sum((Z @ Dv) ** 2, axis=1)
+        base = v
+
+        def along(t):
+            vt = base + t * a_D
+            log_q, _, _ = smooth_log(1.0 - r2 / vt, rho)
+            val = float(weights @ (0.5 * np.log(vt) - k * log_q))
+            return val if np.isfinite(val) else np.inf
+
+        scale = np.trace(B) / max(np.trace(D), np.finfo(float).tiny)
+        res = minimize_scalar(
+            lambda lt: along(np.exp(lt) * scale),
+            bounds=(-40.0, 5.0),
+            method="bounded",
+        )
+        t = np.exp(res.x) * scale
+        if not res.fun < value:
+            return None
+        Bt = B + t * D
+        new = evaluate(Bt, rho)
+        return (Bt, new) if new[0] < value else None
+
+    n_iter, stages = 0, []
+    for rho in rho_schedule:
+        value, v, d_log_q = evaluate(B, rho)
+        nit, converged, a = 0, False, 1.0
+        while nit < max_iter:
+            # Over-relaxation: after an accepted step, try a longer one.
+            step = reweight(B, value, v, d_log_q, rho, min(2 * a, A_MAX))
+            if step is not None:
+                B, (new_value, v, d_log_q), a = step
+            else:
+                step = grow(B, value, v, d_log_q, rho)
+                if step is None:
+                    converged = True
+                    break
+                B, (new_value, v, d_log_q) = step
+                a = 1.0
+            nit += 1
+            rel = abs(value - new_value) / max(abs(value), np.finfo(float).tiny)
+            value = new_value
+            if rel < tol:
+                # A plain-update plateau may hide a growth direction.
+                step = grow(B, value, v, d_log_q, rho)
+                if step is None or abs(step[1][0] - value) < tol * abs(value):
+                    converged = True
+                    break
+                B, (value, v, d_log_q) = step
+                nit += 1
+        n_iter += nit
+        stages.append(
+            {"rho": float(rho), "nit": nit, "converged": converged, "fun": value}
+        )
+    return B, n_iter, stages
+
+
 class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
     """Uniform-ellipsoid POPS posterior (internal engine).
 
@@ -233,7 +428,24 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         the ``update_hyperprior`` outer loop).
 
     max_iter : int, default=500
-        Maximum L-BFGS iterations per continuation stage.
+        Maximum L-BFGS iterations (``solver='lbfgs'``) or reweighting steps
+        (``solver='reweight'``) per continuation stage.
+
+    solver : {'lbfgs', 'reweight'}, default='lbfgs'
+        How the widths are fitted.
+
+        - ``'lbfgs'``: L-BFGS over the low-rank factor ``U`` (``rank``
+          columns), from a small random start.
+        - ``'reweight'``: fixed-point reweighting of the full-rank block
+          ``B = U U^T`` from its stationarity condition (a matrix geometric
+          mean per step; see :func:`_reweight_widths`), started from the
+          closed-form moment of the POPS corrections. No nonlinear
+          optimizer; each step costs O(n_samples * n_dim**2 + n_dim**3), so
+          it suits moderate ``n_dim`` with large ``n_samples``. ``rank`` is
+          ignored: ``U_`` has one column per retained eigen-direction of
+          ``B``. Requires ``optimize_center=False``, and with
+          ``pac_bayes=True`` requires ``hyperprior_center='phase1'`` (the
+          ``'warm_start'`` ridge is not part of the reweighting objective).
 
     fit_intercept : bool, default=False
         If True, features and targets are centered and an intercept
@@ -362,8 +574,13 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         pushforward support) at the optimum.
 
     n_iter_ : int
-        Total number of L-BFGS iterations over all continuation stages
-        (and outer evidence iterations).
+        Total number of L-BFGS iterations (or accepted reweighting steps)
+        over all continuation stages (and outer evidence iterations).
+
+    stage_info_ : list of dict
+        Per continuation stage (``solver='reweight'`` only): ``rho``,
+        iterations ``nit``, ``converged`` and the stage's final objective
+        ``fun`` (a weighted sum, not divided by ``n_samples``).
 
     n_outer_iter_ : int
         Number of outer evidence iterations performed (1 unless
@@ -442,6 +659,7 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         "rho_schedule": ["array-like"],
         "tol": [Interval(Real, 0, None, closed="neither")],
         "max_iter": [Interval(Integral, 1, None, closed="left")],
+        "solver": [StrOptions({"lbfgs", "reweight"})],
         "fit_intercept": ["boolean"],
         "weights": ["array-like", None],
         "optimize_center": ["boolean"],
@@ -473,6 +691,7 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         rho_schedule=(1e-1, 1e-2, 1e-3, 1e-4),
         tol=1e-8,
         max_iter=500,
+        solver="lbfgs",
         fit_intercept=False,
         weights=None,
         optimize_center=False,
@@ -497,6 +716,7 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         self.rho_schedule = rho_schedule
         self.tol = tol
         self.max_iter = max_iter
+        self.solver = solver
         self.fit_intercept = fit_intercept
         self.weights = weights
         self.optimize_center = optimize_center
@@ -548,6 +768,15 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
                 ),
                 UserWarning,
             )
+
+        if self.solver == "reweight":
+            if self.optimize_center:
+                raise ValueError("solver='reweight' requires optimize_center=False.")
+            if self.pac_bayes and self.hyperprior_center != "phase1":
+                raise ValueError(
+                    "solver='reweight' with pac_bayes=True requires "
+                    "hyperprior_center='phase1'."
+                )
 
         if self.weights is not None:
             sample_weight = _check_sample_weight(
@@ -631,37 +860,61 @@ class _EllipsoidPosterior(RegressorMixin, BaseEstimator):
         tau2 = float(self.hyperprior_scale) * scale2
         update_mode = self.pac_bayes and self.update_hyperprior and not center_on_phase1
         n_outer = self.n_outer if update_mode else 1
-        self.n_iter_ = 0
-        self.n_outer_iter_ = 0
-        for outer in range(n_outer):
-            prec = 1.0 / tau2 if self.pac_bayes and not center_on_phase1 else 0.0
-            for rho in rho_schedule:
-                res = minimize(
-                    objective,
-                    psi[free],
-                    args=(Z, yc, b0, sample_weight, self.delta, rho, psi0, prec),
-                    method="L-BFGS-B",
-                    jac=True,
-                    tol=self.tol,
-                    options={"maxiter": self.max_iter},
-                )
-                psi[free] = res.x
-                self.n_iter_ += int(res.nit)
-            self.n_outer_iter_ += 1
-            if not update_mode or outer == n_outer - 1:
-                break
-            hd = self._clipped_hess_diag(
-                psi, Z, yc, b0, sample_weight, rho_schedule[-1], warn=False
-            )[free]
-            gamma = float(np.sum(hd / (hd + 1.0 / tau2)))
-            dpsi = psi - psi0
-            tau2_new = (float(dpsi @ dpsi) + 2.0 * self.hh_lambda_2) / (
-                gamma + 2.0 * self.hh_lambda_1
+        if self.solver == "reweight":
+            resid0 = yc - Z @ c_init
+            B = _moment_start(Z, resid0, b0, sample_weight, self.delta, rho_schedule[0])
+            B, n_it, self.stage_info_ = _reweight_widths(
+                Z,
+                resid0,
+                b0,
+                sample_weight,
+                self.delta,
+                rho_schedule,
+                self.max_iter,
+                self.tol,
+                B,
             )
-            rel_change = abs(tau2_new - tau2) / max(tau2, np.finfo(float).tiny)
-            tau2 = tau2_new
-            if rel_change < self.tol:
-                break
+            w, V = eigh(B)
+            keep = w > 1e-14 * max(w.max(), np.finfo(float).tiny)
+            U = V[:, keep] * np.sqrt(w[keep])
+            rank = U.shape[1]
+            self.rank_ = rank
+            psi = np.concatenate([c_init, U.ravel()])
+            psi0 = np.concatenate([c_init, np.zeros(n_dim * rank)])
+            self.n_iter_ = n_it
+            self.n_outer_iter_ = 1
+        else:
+            self.n_iter_ = 0
+            self.n_outer_iter_ = 0
+            for outer in range(n_outer):
+                prec = 1.0 / tau2 if self.pac_bayes and not center_on_phase1 else 0.0
+                for rho in rho_schedule:
+                    res = minimize(
+                        objective,
+                        psi[free],
+                        args=(Z, yc, b0, sample_weight, self.delta, rho, psi0, prec),
+                        method="L-BFGS-B",
+                        jac=True,
+                        tol=self.tol,
+                        options={"maxiter": self.max_iter},
+                    )
+                    psi[free] = res.x
+                    self.n_iter_ += int(res.nit)
+                self.n_outer_iter_ += 1
+                if not update_mode or outer == n_outer - 1:
+                    break
+                hd = self._clipped_hess_diag(
+                    psi, Z, yc, b0, sample_weight, rho_schedule[-1], warn=False
+                )[free]
+                gamma = float(np.sum(hd / (hd + 1.0 / tau2)))
+                dpsi = psi - psi0
+                tau2_new = (float(dpsi @ dpsi) + 2.0 * self.hh_lambda_2) / (
+                    gamma + 2.0 * self.hh_lambda_1
+                )
+                rel_change = abs(tau2_new - tau2) / max(tau2, np.finfo(float).tiny)
+                tau2 = tau2_new
+                if rel_change < self.tol:
+                    break
 
         if center_on_phase1 and self.pac_bayes:
             psi0 = psi.copy()
